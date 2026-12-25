@@ -10,9 +10,11 @@ import csv
 import datetime as dt
 import hashlib
 import io
+import logging
 import os
 import re
 import time
+import warnings
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,6 +29,23 @@ import streamlit as st
 
 import stock_engine as se
 import gemini_stock as gs
+
+# ---------------------------------------------------------------------------
+# 업로드 · 이미지 안전장치
+# ---------------------------------------------------------------------------
+# 압축 폭탄(작은 파일이 수십억 화소로 풀리는 이미지)을 Pillow 단계에서 막습니다.
+MAX_IMAGE_PIXELS = 50_000_000            # 5천만 화소(약 8K×6K) — 이 이상은 열지 않음
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+# Pillow 버전에 따라 예외 클래스 이름이 다를 수 있어 안전하게 잡아 둡니다.
+_PIL_BOMB_ERROR = getattr(Image, "DecompressionBombError", OSError)
+_PIL_BOMB_WARNING = getattr(Image, "DecompressionBombWarning", UserWarning)
+
+MAX_UPLOAD_FILES = 20                    # 한 번에 처리할 수 있는 사진 수
+MAX_UPLOAD_FILE_MB = 30                  # 사진 1장 최대 용량
+MAX_UPLOAD_TOTAL_MB = 200                # 한 번의 업로드 전체 최대 용량
+
+LOG = logging.getLogger("stock_photo_studio")
 
 # ---------------------------------------------------------------------------
 # 페이지 설정
@@ -66,6 +85,45 @@ def digest(data: bytes) -> str:
 
 def human_mb(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+def validate_upload(name: str, data: bytes, index: int = 1) -> Optional[str]:
+    """업로드 파일 1장을 검사합니다. 문제가 있으면 사용자용 안내 문구, 없으면 None.
+
+    서버 파일 경로나 예외 원문은 돌려주지 않고, 원인만 짧게 알려 줍니다(F-10).
+    """
+    if not data:
+        return f"{index}번째 파일 `{name}` 이(가) 비어 있습니다. 다른 파일을 선택해 주세요."
+    if len(data) > MAX_UPLOAD_FILE_MB * 1024 * 1024:
+        return (f"`{name}` 은(는) {human_mb(len(data))} 로 장당 제한 "
+                f"({MAX_UPLOAD_FILE_MB}MB)을 넘습니다. 사진을 줄여서 다시 올려 주세요.")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", _PIL_BOMB_WARNING)
+            with Image.open(io.BytesIO(data)) as probe:
+                width, height = probe.size
+    except _PIL_BOMB_ERROR:
+        return (f"`{name}` 은(는) 해상도가 지나치게 큽니다. "
+                f"최대 {MAX_IMAGE_PIXELS // 1_000_000}백만 화소까지 처리할 수 있습니다.")
+    except Exception:  # noqa: BLE001 — 손상·미지원 파일
+        return (f"`{name}` 을(를) 열 수 없습니다. "
+                "지원하지 않는 형식이거나 파일이 손상되었을 수 있습니다.")
+    if width * height > MAX_IMAGE_PIXELS:
+        return (f"`{name}` 은(는) {width}×{height} ({width * height / 1_000_000:.1f}MP) 로 "
+                f"허용 해상도({MAX_IMAGE_PIXELS // 1_000_000}백만 화소)를 넘습니다. 줄여서 다시 올려 주세요.")
+    return None
+
+
+def validate_upload_set(files: List[Any]) -> Optional[str]:
+    """한 번에 올린 파일 묶음의 개수·총 용량을 검사합니다."""
+    if len(files) > MAX_UPLOAD_FILES:
+        return (f"한 번에 최대 {MAX_UPLOAD_FILES}장까지 처리할 수 있습니다. "
+                f"현재 {len(files)}장이 선택되었습니다. 나눠서 올려 주세요.")
+    total = sum(len(f.getvalue()) for f in files)
+    if total > MAX_UPLOAD_TOTAL_MB * 1024 * 1024:
+        return (f"전체 용량 {human_mb(total)} 이(가) 한 번에 처리할 수 있는 "
+                f"{MAX_UPLOAD_TOTAL_MB}MB 를 넘습니다. 나눠서 올려 주세요.")
+    return None
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
@@ -286,14 +344,18 @@ st.title("📸 스톡사진 심사 통과 자동보정 스튜디오")
 st.caption("Adobe Stock · Shutterstock **심사 기준 사전 진단** + **과보정 방지 보정 엔진** + "
            "**Adobe Stock CSV 내보내기**.  Gemini API 키 없이도 진단·보정·일괄처리·CSV 가 100% 동작합니다.")
 
-tab_single, tab_batch, tab_help = st.tabs(["🔍 단일 사진 정밀 진단 · 보정", "🗂️ 다중 파일 / 폴더 일괄 보정", "📚 스톡 기준 · 사용법"])
+tab_single, tab_batch, tab_help = st.tabs(["🔍 단일 사진 정밀 진단 · 보정", "🗂️ 다중 파일 일괄 보정", "📚 스톡 기준 · 사용법"])
 
 # ===========================================================================
 # TAB 1 — 단일 사진
 # ===========================================================================
 with tab_single:
-    up = st.file_uploader("사진을 선택하세요 (JPG · PNG · HEIC · TIFF)", type=["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "webp", "bmp"],
+    up = st.file_uploader("사진을 선택하세요 (JPG · PNG · HEIC · TIFF · 최대 "
+                          f"{MAX_UPLOAD_FILE_MB}MB / {MAX_IMAGE_PIXELS // 1_000_000}백만 화소)",
+                          type=["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "webp", "bmp"],
                           key="single_upload")
+
+    single_problem = validate_upload(up.name, up.getvalue()) if up else None
 
     if not up:
         st.info("사진을 올리면 **① 심사 사전 진단 → ② 프리셋 보정 → ③ Before/After 비교 → ④ CSV 내보내기** 순서로 진행됩니다.")
@@ -310,6 +372,8 @@ with tab_single:
             st.markdown("**③ 메타데이터 & CSV**")
             st.write("Gemini 키가 있으면 영문 제목·키워드 25~30개·카테고리·IP 리스크를 자동 생성하고, "
                      "Adobe Stock 업로드용 CSV 로 바로 내보냅니다.")
+    elif single_problem:
+        st.error(single_problem)
     else:
         data = up.getvalue()
         name = up.name
@@ -496,61 +560,37 @@ with tab_batch:
     st.markdown("여러 장을 한 번에 진단·보정합니다. 진단 점수표와 함께 **보정본 ZIP** 과 "
                 "**Adobe Stock CSV** 를 한꺼번에 받을 수 있습니다.")
 
-    src_mode = st.radio("사진 가져오기", ["파일 선택", "폴더 경로 (내 PC)"], horizontal=True, key="batch_mode")
-    batch_paths: List[str] = []
-    uploaded_files = []
+    uploaded_files = st.file_uploader(
+        "사진들을 한꺼번에 선택하세요 (복수 선택 가능 · JPG · PNG · HEIC · TIFF · "
+        f"최대 {MAX_UPLOAD_FILES}장, 장당 {MAX_UPLOAD_FILE_MB}MB)",
+        type=["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "webp", "bmp"],
+        accept_multiple_files=True, key="batch_upload")
+    if uploaded_files:
+        st.write(f"선택된 사진: **{len(uploaded_files)}장** · "
+                 f"전체 {human_mb(sum(len(f.getvalue()) for f in uploaded_files))}")
 
-    if src_mode == "파일 선택":
-        uploaded_files = st.file_uploader(
-            "사진들을 한꺼번에 선택하세요 (복수 선택 가능 · JPG · PNG · HEIC · TIFF)",
-            type=["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "webp", "bmp"],
-            accept_multiple_files=True, key="batch_upload")
-        if uploaded_files:
-            st.write(f"선택된 사진: **{len(uploaded_files)}장**")
-    else:
-        fc1, fc2 = st.columns([3, 1])
-        folder = fc1.text_input("폴더 경로", placeholder=r"예: C:\Users\me\Pictures\stock_candidates",
-                                key="batch_folder")
-        recursive = fc2.checkbox("하위 폴더 포함", value=False)
-        if folder:
-            batch_paths = se.iter_image_files(folder, recursive=recursive)
-            if batch_paths:
-                st.success(f"이미지 {len(batch_paths)}장을 찾았습니다.")
-                with st.expander("파일 목록"):
-                    st.write("\n".join(os.path.basename(p) for p in batch_paths[:200]))
-            else:
-                st.warning("폴더에서 이미지 파일을 찾지 못했습니다. 경로를 확인하세요. "
-                           "(이 기능은 앱을 내 PC에서 실행할 때만 동작합니다)")
+    batch_problem = validate_upload_set(uploaded_files) if uploaded_files else None
+    if batch_problem:
+        st.error(batch_problem)
 
-    n_items = len(uploaded_files) if uploaded_files else len(batch_paths)
+    n_items = len(uploaded_files)
     b1, b2 = st.columns([2, 2])
     with b1:
         batch_auto = st.checkbox("사진별 자동 튜닝", value=True, key="batch_auto",
                                  help="각 사진의 클리핑·노출·선명도에 맞춰 프리셋을 자동 보정합니다.")
         batch_strip_all = st.checkbox("🧹 메타데이터(EXIF·GPS·촬영정보) 모두 삭제하고 저장",
                                       value=(meta_label == "모두 제거"), key="batch_strip_all")
-        save_to_folder = st.checkbox("보정본을 같은 폴더의 stock_output 에도 저장", value=False,
-                                     disabled=src_mode != "폴더 경로")
     with b2:
         use_gemini_batch = st.checkbox("AI 메타데이터도 함께 생성 (사진당 1회 호출)", value=False,
                                        disabled=not bool(api_key))
         if not api_key:
             st.caption("Gemini 키를 넣으면 일괄 메타데이터 생성이 가능합니다.")
 
-    run_batch = st.button(f"🚀 {n_items}장 일괄 진단·보정 시작", type="primary", disabled=n_items == 0)
+    run_batch = st.button(f"🚀 {n_items}장 일괄 진단·보정 시작", type="primary",
+                          disabled=n_items == 0 or bool(batch_problem))
 
     if run_batch and n_items:
-        items: List[Tuple[str, bytes]] = []
-        if uploaded_files:
-            for f in uploaded_files:
-                items.append((f.name, f.getvalue()))
-        else:
-            for p in batch_paths:
-                try:
-                    with open(p, "rb") as fh:
-                        items.append((os.path.basename(p), fh.read()))
-                except OSError as e:
-                    st.warning(f"읽기 실패: {p} ({e})")
+        items: List[Tuple[str, bytes]] = [(f.name, f.getvalue()) for f in uploaded_files]
 
         progress = st.progress(0.0)
         status = st.empty()
@@ -559,11 +599,18 @@ with tab_batch:
         csv_rows: List[Dict[str, Any]] = []
         params_for_batch = current_params if not batch_auto else None
         results: List[Dict[str, Any]] = []
-        out_dir = os.path.join(folder, "stock_output") if (save_to_folder and src_mode == "폴더 경로") else None
 
         with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for idx, (fname, raw) in enumerate(items, start=1):
                 status.text(f"처리 중 ({idx}/{len(items)}): {fname}")
+                problem = validate_upload(fname, raw, idx)
+                if problem:
+                    st.warning(problem)
+                    rows.append({"파일": fname, "MP": 0, "크기": "-", "점수": 0, "판정": "건너뜀",
+                                 "하이라이트%": 0, "암부%": 0, "선명도": 0, "노이즈": 0,
+                                 "주의/위험": "업로드 제한 초과 또는 열 수 없는 파일", "출력파일": "-"})
+                    progress.progress(idx / len(items))
+                    continue
                 try:
                     ana = cached_analyze(raw, fname, to_srgb)
                     metrics = ana["metrics"]
@@ -575,13 +622,6 @@ with tab_batch:
                                          quality, subsampling, to_srgb, b_keep_meta, b_strip_loc)
                     out_name = se.stock_filename(fname)
                     zf.writestr(out_name, res["jpeg"])
-                    if out_dir:
-                        try:
-                            os.makedirs(out_dir, exist_ok=True)
-                            with open(os.path.join(out_dir, out_name), "wb") as fh:
-                                fh.write(res["jpeg"])
-                        except OSError:
-                            pass
 
                     issues = [c["label"] for c in report["checks"] if c["severity"] in ("fail", "warn")]
                     rows.append({
@@ -614,13 +654,16 @@ with tab_batch:
                             else:
                                 rows[-1]["제목(AI)"] = f"실패: {gres.get('error', '')[:40]}"
                             time.sleep(0.6)
-                        except Exception as e:  # noqa: BLE001
-                            rows[-1]["제목(AI)"] = f"오류: {e}"
+                        except Exception:  # noqa: BLE001 — 원인은 서버 로그로만
+                            LOG.exception("AI 메타데이터 생성 실패: %s", fname)
+                            rows[-1]["제목(AI)"] = "오류 (AI 메타데이터 생성 실패)"
                     csv_rows.append(csv_row)
-                except Exception as e:  # noqa: BLE001
-                    rows.append({"파일": fname, "MP": 0, "크기": "-", "점수": 0, "판정": f"실패: {e}",
+                except Exception:  # noqa: BLE001 — 경로·예외 원문은 화면에 내보내지 않는다(F-10)
+                    LOG.exception("배치 처리 실패: %s", fname)
+                    rows.append({"파일": fname, "MP": 0, "크기": "-", "점수": 0, "판정": "처리 실패",
                                  "하이라이트%": 0, "암부%": 0, "선명도": 0, "노이즈": 0,
-                                 "주의/위험": "-", "출력파일": "-"})
+                                 "주의/위험": "파일을 열지 못했습니다. 형식·손상 여부를 확인해 주세요.",
+                                 "출력파일": "-"})
                 progress.progress(idx / len(items))
 
         status.text("완료")
