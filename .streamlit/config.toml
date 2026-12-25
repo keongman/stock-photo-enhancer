@@ -1,0 +1,12 @@
+# Streamlit 런타임 설정 — 로컬 실행과 Streamlit Cloud 가 같은 값으로 동작하도록 함께 커밋합니다.
+
+[server]
+# 업로드 요청 1회 최대 용량(MB). 앱 코드에서 장당 30MB · 최대 20장 · 전체 200MB 를 추가로 검사합니다.
+maxUploadSize = 200
+# 기본값 그대로: CSRF(XSRF) 보호 · CORS 보호를 켜 둡니다.
+enableXsrfProtection = true
+enableCORS = true
+
+[client]
+# 처리되지 않은 예외의 스택 트레이스·서버 경로를 화면에 노출하지 않습니다(예외 종류만 표시, 상세는 서버 로그).
+showErrorDetails = "type"
