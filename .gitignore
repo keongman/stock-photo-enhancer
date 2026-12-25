@@ -1,0 +1,8 @@
+# 압축 배포본은 저장소에 올리지 않습니다(같은 코드가 두 벌 공개되는 것을 막음)
+*.zip
+
+# 파이썬 · 스트림릿 부산물
+__pycache__/
+*.py[cod]
+.streamlit/secrets.toml
+stock_output/
